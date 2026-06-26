@@ -1,0 +1,11 @@
+# Third-party dependencies for rxn_wheels
+# Generated from imports in: attitude_visuals.py, core.py, utils.py,
+# tuning.py, tuning_total.py, visuals.py, compare_roll_rate.py
+
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.7
+numba>=0.57
+PySide6>=6.5
+vispy>=0.13
+cartopy>=0.22

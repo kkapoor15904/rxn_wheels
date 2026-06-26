@@ -1,0 +1,41 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Numba JIT cache
+*.nbc
+*.nbi
+
+# Packaging / tooling
+*.egg-info/
+.eggs/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# IDE / OS
+.cursor/
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local notes (not part of the public project docs)
+AI-Usage.md
+
+# Generated plots and simulation outputs
+test.png
+roll_rate_comparison.png
+roll_rate_comparison.npz
+*.npz
