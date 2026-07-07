@@ -26,7 +26,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from scipy.constants import kilo
-from scipy.spatial.transform import Rotation
 from vispy import scene
 from vispy.geometry import create_cube
 from vispy.visuals.transforms import MatrixTransform
@@ -37,14 +36,17 @@ from core import (
     M_OE,
     BodyInertialRotationState,
     BodyPositionState,
+    MagnetorquerDetumbleController,
+    MagnetorquerState,
     ReactionWheelStates,
     RwNjitMotorParams,
     attitude_rate,
+    magnetic_field_eci,
     omega_IE_I,
     to_WGS,
     to_WGS_rates,
 )
-from utils import MU, R_EARTH, class_rk85_step
+from utils import MU, R_EARTH, class_rk85_step, euler_zyx_from_matrix
 
 # ---- Constants ----
 
@@ -73,6 +75,20 @@ RW_SETPOINT = np.array([0.0, 0.0, 25.0], dtype=_F64)
 RW_DT = 1e-3
 RW_PID_KP, RW_PID_KI, RW_PID_KD = 0.005, 0.01, 0.0
 _RW_CANCEL_STRIDE = 250
+
+# Magnetorquers (dipole model in core.MagnetorquerState)
+DEFAULT_MT_MODEL = MagnetorquerState()
+MT_DIPOLE_COMMAND = np.zeros(3, dtype=_F64)
+MT_ENABLED = False
+
+# Detumble mode: magnetorquer-only B-dot + nadir pointing (no reaction-wheel torque)
+DETUMBLE_MODE = False
+DEFAULT_MT_DETUMBLE = MagnetorquerDetumbleController()
+INITIAL_DETUMBLE_OMEGA = np.array([0.1, 0.05, 0.15], dtype=_F64)
+# Small-sat inertia for detumble (5 kg, 0.5 m cube); display body stays 1000 kg / 10 m.
+DETUMBLE_BODY_M = 5.0
+DETUMBLE_BODY_L = 0.5
+DETUMBLE_BODY_J = DETUMBLE_BODY_M * DETUMBLE_BODY_L**2 / 6.0
 
 # Default orbit parameters (sidebar spinboxes)
 DEFAULT_H_MIN_KM = 500.0
@@ -109,10 +125,10 @@ def y_axis_label_pos(frame_matrix, y_beyond=AXIS_LABEL_Y_OFFSET):
 
 
 def attitude_from_r_ib(r_ib, wgs_coords, t):
-    """NED Euler attitude from inertial body orientation and local NED frame."""
+    """NED Euler ``[roll, pitch, yaw]`` from inertial body orientation and local NED."""
     m_oi = M_OE(wgs_coords) @ M_EI(t)
     r_bo = r_ib @ m_oi.T
-    return Rotation.from_matrix(r_bo).as_euler("ZYX")
+    return euler_zyx_from_matrix(r_bo)
 
 
 def attitude_deg(attitude):
@@ -128,7 +144,7 @@ def wgs_kinematics_from_eci(t, eci_coords, eci_rates):
 
 
 def ned_attitude_rates_from_frame(t, eci_coords, eci_rates, attitude, omega_ib_b):
-    """NED Euler rates (ZYX yaw/pitch/roll) from frame ephemeris and body ω."""
+    """NED Euler rates ``[roll_rate, pitch_rate, yaw_rate]`` from ephemeris and body ω."""
     wgs_pos, wgs_rate = wgs_kinematics_from_eci(t, eci_coords, eci_rates)
     return attitude_rate([omega_ib_b, attitude, wgs_pos, wgs_rate], t)
 
@@ -194,6 +210,139 @@ def _wheel_torque_njit(omega_bw, omega_bw_dot, omega_ib, omega_ib_dot, jj):
             hdot[0] + omega_ib[1] * h[2] - omega_ib[2] * h[1],
             hdot[1] + omega_ib[2] * h[0] - omega_ib[0] * h[2],
             hdot[2] + omega_ib[0] * h[1] - omega_ib[1] * h[0],
+        ],
+        dtype=np.float64,
+    )
+
+
+@njit(cache=True)
+def _clip_dipole_njit(m_command, dipole_max):
+    out = np.empty(3, dtype=np.float64)
+    for i in range(3):
+        if m_command[i] < -dipole_max:
+            out[i] = -dipole_max
+        elif m_command[i] > dipole_max:
+            out[i] = dipole_max
+        else:
+            out[i] = m_command[i]
+    return out
+
+
+@njit(cache=True)
+def _cross3_njit(a, b):
+    return np.array(
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ],
+        dtype=np.float64,
+    )
+
+
+@njit(cache=True)
+def _magnetic_field_body_njit(b_eci, r_ib):
+    b_b = np.empty(3, dtype=np.float64)
+    for i in range(3):
+        s = 0.0
+        for j in range(3):
+            s += r_ib[i, j] * b_eci[j]
+        b_b[i] = s
+    return b_b
+
+
+@njit(cache=True)
+def _detumble_dipole_command_njit(
+    omega_ib_b,
+    r_ib,
+    b_eci,
+    ned_z_i,
+    k_bdot,
+    k_nadir,
+    omega_threshold,
+    blend_width,
+    dipole_max,
+):
+    """Numba mirror of core.MagnetorquerDetumbleController.dipole_command."""
+    b_b = _magnetic_field_body_njit(b_eci, r_ib)
+
+    m_bdot = _cross3_njit(omega_ib_b, b_b)
+    m_bdot[0] = k_bdot * m_bdot[0]
+    m_bdot[1] = k_bdot * m_bdot[1]
+    m_bdot[2] = k_bdot * m_bdot[2]
+    m_bdot = _clip_dipole_njit(m_bdot, dipole_max)
+
+    omega_norm = np.sqrt(
+        omega_ib_b[0] * omega_ib_b[0]
+        + omega_ib_b[1] * omega_ib_b[1]
+        + omega_ib_b[2] * omega_ib_b[2]
+    )
+    if blend_width <= 0.0:
+        w_nadir = 1.0 if omega_norm <= omega_threshold else 0.0
+    else:
+        t = (omega_threshold + blend_width - omega_norm) / (2.0 * blend_width)
+        if t < 0.0:
+            w_nadir = 0.0
+        elif t > 1.0:
+            w_nadir = 1.0
+        else:
+            w_nadir = t
+
+    if w_nadir <= 0.0:
+        return m_bdot
+
+    z_desired = np.empty(3, dtype=np.float64)
+    for i in range(3):
+        s = 0.0
+        for j in range(3):
+            s += r_ib[i, j] * ned_z_i[j]
+        z_desired[i] = s
+    z_norm = np.sqrt(
+        z_desired[0] * z_desired[0]
+        + z_desired[1] * z_desired[1]
+        + z_desired[2] * z_desired[2]
+    )
+    if z_norm == 0.0:
+        z_desired = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        inv_z = 1.0 / z_norm
+        z_desired[0] *= inv_z
+        z_desired[1] *= inv_z
+        z_desired[2] *= inv_z
+
+    error_axis = _cross3_njit(
+        np.array([0.0, 0.0, 1.0], dtype=np.float64), z_desired
+    )
+    m_nadir = _cross3_njit(error_axis, b_b)
+    m_nadir[0] *= k_nadir
+    m_nadir[1] *= k_nadir
+    m_nadir[2] *= k_nadir
+    m_nadir = _clip_dipole_njit(m_nadir, dipole_max)
+
+    if w_nadir >= 1.0:
+        return m_nadir
+
+    m_blend = np.empty(3, dtype=np.float64)
+    one_minus_w = 1.0 - w_nadir
+    for i in range(3):
+        m_blend[i] = one_minus_w * m_bdot[i] + w_nadir * m_nadir[i]
+    return _clip_dipole_njit(m_blend, dipole_max)
+
+
+@njit(cache=True)
+def _magnetorquer_torque_njit(dipole_b, b_eci, r_ib):
+    """τ_B = m × (R_IB @ B_I)."""
+    b_b = np.empty(3, dtype=np.float64)
+    for i in range(3):
+        s = 0.0
+        for j in range(3):
+            s += r_ib[i, j] * b_eci[j]
+        b_b[i] = s
+    return np.array(
+        [
+            dipole_b[1] * b_b[2] - dipole_b[2] * b_b[1],
+            dipole_b[2] * b_b[0] - dipole_b[0] * b_b[2],
+            dipole_b[0] * b_b[1] - dipole_b[1] * b_b[0],
         ],
         dtype=np.float64,
     )
@@ -269,12 +418,23 @@ def _integrate_reaction_wheels_njit(
     u_max,
     i_max,
     cancel_stride,
+    b_eci,
+    dipole_command,
+    mt_enabled,
+    detumble_enabled,
+    ned_z_i,
+    k_bdot,
+    k_nadir,
+    omega_threshold,
+    blend_width,
+    dipole_max,
 ):
     inv_dt = 1.0 / rw_dt
     rotvec = np.empty(3, dtype=np.float64)
     omega_ib_b_dot = np.empty(3, dtype=np.float64)
     ang_acc = np.empty(3, dtype=np.float64)
     pwm = np.empty(3, dtype=np.float64)
+    dipole_step = np.empty(3, dtype=np.float64)
 
     for step_idx in range(n_steps):
         if step_idx % cancel_stride == 0 and cancel_flag[0] != 0:
@@ -286,22 +446,51 @@ def _integrate_reaction_wheels_njit(
                 ext_torque,
                 pid_integral,
                 pid_prev_err,
+                dipole_command,
             )
+
+        if detumble_enabled != 0:
+            dipole_step = _detumble_dipole_command_njit(
+                omega_ib_b,
+                r_ib,
+                b_eci,
+                ned_z_i,
+                k_bdot,
+                k_nadir,
+                omega_threshold,
+                blend_width,
+                dipole_max,
+            )
+            for i in range(3):
+                dipole_command[i] = dipole_step[i]
+        elif mt_enabled == 0:
+            for i in range(3):
+                dipole_command[i] = 0.0
 
         blend = (np.tanh(2.0 * (t_orbit + step_idx * rw_dt - np.pi)) + 1.0) * 0.5
 
         h0 = body_j * omega_ib_b[0]
         h1 = body_j * omega_ib_b[1]
         h2 = body_j * omega_ib_b[2]
-        omega_ib_b_dot[0] = (
-            ext_torque[0] - (omega_ib_b[1] * h2 - omega_ib_b[2] * h1)
-        ) * body_j_inv
-        omega_ib_b_dot[1] = (
-            ext_torque[1] - (omega_ib_b[2] * h0 - omega_ib_b[0] * h2)
-        ) * body_j_inv
-        omega_ib_b_dot[2] = (
-            ext_torque[2] - (omega_ib_b[0] * h1 - omega_ib_b[1] * h0)
-        ) * body_j_inv
+        tau0 = ext_torque[0]
+        tau1 = ext_torque[1]
+        tau2 = ext_torque[2]
+        if detumble_enabled != 0:
+            tau0 = 0.0
+            tau1 = 0.0
+            tau2 = 0.0
+            mt = _magnetorquer_torque_njit(dipole_command, b_eci, r_ib)
+            tau0 += mt[0]
+            tau1 += mt[1]
+            tau2 += mt[2]
+        elif mt_enabled != 0:
+            mt = _magnetorquer_torque_njit(dipole_command, b_eci, r_ib)
+            tau0 += mt[0]
+            tau1 += mt[1]
+            tau2 += mt[2]
+        omega_ib_b_dot[0] = (tau0 - (omega_ib_b[1] * h2 - omega_ib_b[2] * h1)) * body_j_inv
+        omega_ib_b_dot[1] = (tau1 - (omega_ib_b[2] * h0 - omega_ib_b[0] * h2)) * body_j_inv
+        omega_ib_b_dot[2] = (tau2 - (omega_ib_b[0] * h1 - omega_ib_b[1] * h0)) * body_j_inv
         omega_ib_b[0] += omega_ib_b_dot[0] * rw_dt
         omega_ib_b[1] += omega_ib_b_dot[1] * rw_dt
         omega_ib_b[2] += omega_ib_b_dot[2] * rw_dt
@@ -310,6 +499,12 @@ def _integrate_reaction_wheels_njit(
         rotvec[1] = omega_ib_b[1] * rw_dt
         rotvec[2] = omega_ib_b[2] * rw_dt
         r_ib = _advance_r_ib_njit(r_ib, rotvec)
+
+        if detumble_enabled != 0:
+            ext_torque[0] = 0.0
+            ext_torque[1] = 0.0
+            ext_torque[2] = 0.0
+            continue
 
         for axis in range(3):
             err = setpoints[axis] * blend - rw_state[axis]
@@ -344,7 +539,7 @@ def _integrate_reaction_wheels_njit(
         ext_torque[1] = -torque[1]
         ext_torque[2] = -torque[2]
 
-    return True, omega_ib_b, r_ib, rw_state, ext_torque, pid_integral, pid_prev_err
+    return True, omega_ib_b, r_ib, rw_state, ext_torque, pid_integral, pid_prev_err, dipole_command
 
 
 def integrate_reaction_wheels(
@@ -362,13 +557,32 @@ def integrate_reaction_wheels(
     cancel_flag,
     setpoints=None,
     motor_params=None,
+    b_eci=None,
+    dipole_command=None,
+    mt_enabled=False,
+    detumble_enabled=False,
+    ned_z_i=None,
+    mt_detumble=None,
 ):
     """Integrate RW + body attitude for one orbit timestep (Numba-accelerated)."""
     if motor_params is None:
         motor_params = _RW_MOTOR
     if setpoints is None:
         setpoints = RW_SETPOINT
+    if b_eci is None:
+        b_eci = np.zeros(3, dtype=_F64)
+    if dipole_command is None:
+        dipole_command = MT_DIPOLE_COMMAND.copy()
+    if ned_z_i is None:
+        ned_z_i = np.array([0.0, 0.0, -1.0], dtype=_F64)
+    if mt_detumble is None:
+        mt_detumble = DEFAULT_MT_DETUMBLE
     setpoints = np.ascontiguousarray(setpoints, dtype=_F64)
+    b_eci = np.ascontiguousarray(b_eci, dtype=_F64)
+    dipole_command = np.ascontiguousarray(dipole_command, dtype=_F64)
+    ned_z_i = np.ascontiguousarray(ned_z_i, dtype=_F64)
+    mt_flag = np.int8(1 if mt_enabled else 0)
+    detumble_flag = np.int8(1 if detumble_enabled else 0)
     if cancel_flag[0] != 0:
         return (
             False,
@@ -378,6 +592,7 @@ def integrate_reaction_wheels(
             ext_torque,
             pid_integral,
             pid_prev_err,
+            dipole_command,
         )
 
     return _integrate_reaction_wheels_njit(
@@ -406,6 +621,16 @@ def integrate_reaction_wheels(
         motor_params.u_max,
         motor_params.i_max,
         _RW_CANCEL_STRIDE,
+        b_eci,
+        dipole_command,
+        mt_flag,
+        detumble_flag,
+        ned_z_i,
+        float(mt_detumble.k_bdot),
+        float(mt_detumble.k_nadir),
+        float(mt_detumble.omega_threshold),
+        float(mt_detumble.blend_width),
+        float(mt_detumble.dipole_max),
     )
 
 
@@ -431,6 +656,8 @@ class AttitudeSimulation:
         self.body_rot_state = BodyInertialRotationState(m=1000.0, l=10.0)
         self.rw_model = ReactionWheelStates()
         self._rw_motor = RwNjitMotorParams(self.rw_model)
+        self.mt_model = MagnetorquerState()
+        self.mt_detumble = DEFAULT_MT_DETUMBLE
         self.orbit_dt = 60.0
         self.rw_dt = RW_DT
         self.n_rw_steps = max(1, int(round(self.orbit_dt / RW_DT)))
@@ -449,6 +676,10 @@ class AttitudeSimulation:
         self._body_j_inv = 1.0 / self.body_rot_state.J
         self._cancel_flag = np.zeros(1, dtype=np.int8)
         self.rw_setpoint = RW_SETPOINT.copy()
+        self.mt_enabled = MT_ENABLED
+        self.mt_dipole_command = MT_DIPOLE_COMMAND.copy()
+        self.detumble_mode = DETUMBLE_MODE
+        self._update_body_inertia()
         self.ext_torque = np.zeros(3, dtype=_F64)
         self._trajectory_km_cache = np.empty((0, 3), dtype=_F32)
         self._trajectory_dirty = True
@@ -458,6 +689,8 @@ class AttitudeSimulation:
         self.omega_ib_b_hist = []
         self.r_ib_hist = []
         self.rw_speeds_hist = []
+        self.mt_dipole_hist = []
+        self.mt_torque_hist = []
         self.t_hist = []
         self.wgs_pos_hist = []
         self.wgs_rate_hist = []
@@ -494,13 +727,24 @@ class AttitudeSimulation:
             return (R_EARTH + DEFAULT_H_MAX_KM * kilo) * ECI_METERS_TO_VISPY
         return (R_EARTH + self.pos_state.h_max) * ECI_METERS_TO_VISPY
 
+    def _update_body_inertia(self):
+        if self.detumble_mode:
+            self._body_j = float(DETUMBLE_BODY_J)
+        else:
+            self._body_j = float(self.body_rot_state.J)
+        self._body_j_inv = 1.0 / self._body_j
+
     def reset(self):
         if not self.orbit_configured:
             return
         if self.orbit_cache is None:
             self.pos_state.reset()
         self.body_rot_state.reset()
+        if self.detumble_mode:
+            self.body_rot_state.space = INITIAL_DETUMBLE_OMEGA.copy()
+            self.body_rot_state.space0 = INITIAL_DETUMBLE_OMEGA.copy()
         self.rw_model.reset()
+        self.mt_model.reset()
         self.t = 0.0
         self.orbit_step = 0
         self.orbit_loop = 0
@@ -508,10 +752,11 @@ class AttitudeSimulation:
         self.rw_state = self.rw_model.flat_state().copy()
         self._pid_integral = np.zeros(3, dtype=_F64)
         self._pid_prev_err = np.zeros(3, dtype=_F64)
-        self._body_j = float(self.body_rot_state.J)
-        self._body_j_inv = 1.0 / self.body_rot_state.J
+        self._update_body_inertia()
         self._cancel_flag = np.zeros(1, dtype=np.int8)
         self.rw_setpoint = RW_SETPOINT.copy()
+        self.mt_enabled = MT_ENABLED
+        self.mt_dipole_command = MT_DIPOLE_COMMAND.copy()
         self.ext_torque = np.zeros(3, dtype=_F64)
         self._trajectory_km_cache = np.empty((0, 3), dtype=_F32)
         self._trajectory_dirty = True
@@ -521,6 +766,8 @@ class AttitudeSimulation:
         self.omega_ib_b_hist = []
         self.r_ib_hist = []
         self.rw_speeds_hist = []
+        self.mt_dipole_hist = []
+        self.mt_torque_hist = []
         self.t_hist = []
         self.wgs_pos_hist = []
         self.wgs_rate_hist = []
@@ -580,6 +827,15 @@ class AttitudeSimulation:
         self.omega_ib_b_hist.append(omega_ib_b)
         self.r_ib_hist.append(self.r_ib.copy())
         self.rw_speeds_hist.append(self.rw_state[:3].copy())
+        if self.detumble_mode or self.mt_enabled:
+            dipole = self.mt_dipole_command.copy()
+            self.mt_dipole_hist.append(dipole)
+            self.mt_torque_hist.append(
+                self.mt_model.torque_on_body(eci_coords, self.r_ib, dipole_command=dipole)
+            )
+        else:
+            self.mt_dipole_hist.append(np.zeros(3, dtype=_F64))
+            self.mt_torque_hist.append(np.zeros(3, dtype=_F64))
         self.wgs_pos_hist.append(wgs_coords.copy())
         self.wgs_rate_hist.append(wgs_rate.copy())
         self.attitude_rates_hist.append(
@@ -612,6 +868,11 @@ class AttitudeSimulation:
         if self.r_ib is None:
             self.r_ib = M_BO(self.body_rot_state.attitude0) @ m_oi
 
+        b_eci = magnetic_field_eci(eci_coords)
+        ned_z_i = m_oi.T @ np.array([0.0, 0.0, 1.0], dtype=_F64)
+        use_detumble = self.detumble_mode
+        use_mt = self.mt_enabled and not use_detumble
+
         (
             completed,
             omega_ib_b,
@@ -620,6 +881,7 @@ class AttitudeSimulation:
             self.ext_torque,
             self._pid_integral,
             self._pid_prev_err,
+            self.mt_dipole_command,
         ) = integrate_reaction_wheels(
             t_sim,
             self.n_rw_steps,
@@ -635,6 +897,12 @@ class AttitudeSimulation:
             self._cancel_flag,
             self.rw_setpoint,
             self._rw_motor,
+            b_eci=b_eci,
+            dipole_command=self.mt_dipole_command,
+            mt_enabled=use_mt,
+            detumble_enabled=use_detumble,
+            ned_z_i=ned_z_i,
+            mt_detumble=self.mt_detumble,
         )
         if not completed:
             self.body_rot_state.space = omega_ib_b
@@ -676,6 +944,8 @@ class AttitudeSimulation:
             "omega_ib_b": self.omega_ib_b_hist[index],
             "r_ib": self.r_ib_hist[index],
             "rw_speeds": self.rw_speeds_hist[index],
+            "mt_dipole": self.mt_dipole_hist[index] if self.mt_dipole_hist else np.zeros(3, dtype=_F64),
+            "mt_torque": self.mt_torque_hist[index] if self.mt_torque_hist else np.zeros(3, dtype=_F64),
             "wgs_pos": self.wgs_pos_hist[index],
             "wgs_rate": self.wgs_rate_hist[index],
             "attitude_rates": self.attitude_rates_hist[index],
@@ -960,6 +1230,29 @@ class AttitudeConfigDialog(QDialog):
         wheels_form.addRow(self.apply_rw_button)
         layout.addWidget(wheels_group)
 
+        mt_group = QGroupBox("Magnetorquers / detumble")
+        mt_form = QFormLayout(mt_group)
+
+        self.detumble_checkbox = QCheckBox(
+            "Detumble mode (B-dot + align body +Z to NED Down)"
+        )
+        self.detumble_checkbox.setChecked(DETUMBLE_MODE)
+        mt_form.addRow(self.detumble_checkbox)
+
+        self.mt_enabled_checkbox = QCheckBox("Enable magnetorquer torque")
+        mt_form.addRow(self.mt_enabled_checkbox)
+
+        self.mt_x_field = self._mt_dipole_field(MT_DIPOLE_COMMAND[0])
+        self.mt_y_field = self._mt_dipole_field(MT_DIPOLE_COMMAND[1])
+        self.mt_z_field = self._mt_dipole_field(MT_DIPOLE_COMMAND[2])
+        mt_form.addRow("mx dipole (A·m²)", self.mt_x_field)
+        mt_form.addRow("my dipole (A·m²)", self.mt_y_field)
+        mt_form.addRow("mz dipole (A·m²)", self.mt_z_field)
+
+        self.apply_mt_button = QPushButton("Apply magnetorquers")
+        mt_form.addRow(self.apply_mt_button)
+        layout.addWidget(mt_group)
+
         camera_group = QGroupBox("Camera")
         camera_form = QFormLayout(camera_group)
 
@@ -1017,6 +1310,16 @@ class AttitudeConfigDialog(QDialog):
         field.setRange(0.0, 50.0)
         field.setDecimals(2)
         field.setSingleStep(1.0)
+        field.setMinimumWidth(95)
+        field.setValue(value)
+        return field
+
+    @staticmethod
+    def _mt_dipole_field(value):
+        field = QDoubleSpinBox()
+        field.setRange(-50.0, 50.0)
+        field.setDecimals(3)
+        field.setSingleStep(0.5)
         field.setMinimumWidth(95)
         field.setValue(value)
         return field
@@ -1087,6 +1390,73 @@ class AttitudeConfigDialog(QDialog):
             dtype=_F64,
         )
 
+    def mt_dipole_fields(self):
+        return self.mt_x_field, self.mt_y_field, self.mt_z_field
+
+    def read_mt_config(self):
+        return {
+            "enabled": self.mt_enabled_checkbox.isChecked(),
+            "dipole_command": np.array(
+                [
+                    self.mt_x_field.value(),
+                    self.mt_y_field.value(),
+                    self.mt_z_field.value(),
+                ],
+                dtype=_F64,
+            ),
+        }
+
+    def read_detumble_enabled(self):
+        return self.detumble_checkbox.isChecked()
+
+    def set_detumble_enabled(self, enabled):
+        self.detumble_checkbox.blockSignals(True)
+        self.detumble_checkbox.setChecked(bool(enabled))
+        self.detumble_checkbox.blockSignals(False)
+        self._update_detumble_ui_state()
+
+    def _update_detumble_ui_state(self):
+        detumble = self.detumble_checkbox.isChecked()
+        self.mt_enabled_checkbox.setEnabled(not detumble)
+        dipole_enabled = not detumble
+        for field in self.mt_dipole_fields():
+            field.setEnabled(dipole_enabled)
+        self.apply_rw_button.setEnabled(not detumble)
+        for field in self.rw_setpoint_fields():
+            field.setEnabled(not detumble)
+
+    def set_detumble_controls_enabled(self, enabled):
+        self.detumble_checkbox.setEnabled(enabled)
+        if enabled:
+            self._update_detumble_ui_state()
+        else:
+            self.mt_enabled_checkbox.setEnabled(False)
+            for field in self.mt_dipole_fields():
+                field.setEnabled(False)
+            self.apply_rw_button.setEnabled(False)
+            for field in self.rw_setpoint_fields():
+                field.setEnabled(False)
+
+    def set_mt_config_fields(self, enabled, dipole_command):
+        self.mt_enabled_checkbox.blockSignals(True)
+        self.mt_enabled_checkbox.setChecked(bool(enabled))
+        self.mt_enabled_checkbox.blockSignals(False)
+        dipole_command = np.asarray(dipole_command, dtype=_F64)
+        for field, value in zip(self.mt_dipole_fields(), dipole_command):
+            field.blockSignals(True)
+            field.setValue(float(value))
+            field.blockSignals(False)
+
+    def set_mt_controls_enabled(self, enabled):
+        self.apply_mt_button.setEnabled(enabled)
+        if enabled:
+            self._update_detumble_ui_state()
+        else:
+            self.detumble_checkbox.setEnabled(False)
+            self.mt_enabled_checkbox.setEnabled(False)
+            for field in self.mt_dipole_fields():
+                field.setEnabled(False)
+
     def set_rw_setpoint_fields(self, setpoint):
         setpoint = np.asarray(setpoint, dtype=_F64)
         for field, value in zip(self.rw_setpoint_fields(), setpoint):
@@ -1095,9 +1465,9 @@ class AttitudeConfigDialog(QDialog):
             field.blockSignals(False)
 
     def set_rw_controls_enabled(self, enabled):
-        self.apply_rw_button.setEnabled(enabled)
+        self.apply_rw_button.setEnabled(enabled and not self.detumble_checkbox.isChecked())
         for field in self.rw_setpoint_fields():
-            field.setEnabled(enabled)
+            field.setEnabled(enabled and not self.detumble_checkbox.isChecked())
 
     def set_orbit_controls_enabled(self, enabled):
         self.apply_orbit_button.setEnabled(enabled)
@@ -1533,8 +1903,8 @@ class AttitudeSidebar(QWidget):
         self.state_placeholder.setVisible(not visible)
 
     def update_readings(self, t, radius, speed, attitude, attitude_rates):
-        yaw_deg, pitch_deg, roll_deg = attitude_deg(attitude)
-        yaw_dot, pitch_dot, roll_dot = np.degrees(attitude_rates)
+        roll_deg, pitch_deg, yaw_deg = attitude_deg(attitude)
+        roll_dot, pitch_dot, yaw_dot = np.degrees(attitude_rates)
         self._set_state_readings_visible(True)
         self.t_value.setText(f"{t:.0f}")
         self.radius_value.setText(f"{radius / 1e3:.1f}")
@@ -1649,6 +2019,8 @@ class AttitudeMainWindow(QMainWindow):
         self._config_action.triggered.connect(self._show_config_dialog)
         self.config_dialog.apply_orbit_button.clicked.connect(self._apply_orbit)
         self.config_dialog.apply_rw_button.clicked.connect(self._sync_rw_setpoint)
+        self.config_dialog.apply_mt_button.clicked.connect(self._sync_mt_config)
+        self.config_dialog.detumble_checkbox.toggled.connect(self._sync_detumble_config)
         for field in self.config_dialog.orbit_fields():
             field.valueChanged.connect(self._on_orbit_field_changed)
         self.sidebar.speed_slider.valueChanged.connect(self._on_speed_changed)
@@ -1675,6 +2047,7 @@ class AttitudeMainWindow(QMainWindow):
 
         self._refresh_display()
         self.sidebar.update_speed_label()
+        self.config_dialog._update_detumble_ui_state()
 
     def _show_config_dialog(self):
         self.config_dialog.show()
@@ -1701,6 +2074,30 @@ class AttitudeMainWindow(QMainWindow):
                 self._update_wheel_plot(frame_data_t=frame_data_t)
         else:
             self._refresh_display()
+
+    def _sync_mt_config(self):
+        global MT_ENABLED, MT_DIPOLE_COMMAND
+        if self.config_dialog.read_detumble_enabled():
+            return
+        mt_config = self.config_dialog.read_mt_config()
+        MT_ENABLED = mt_config["enabled"]
+        MT_DIPOLE_COMMAND = mt_config["dipole_command"].copy()
+        self.simulation.mt_enabled = MT_ENABLED
+        self.simulation.mt_dipole_command = MT_DIPOLE_COMMAND.copy()
+        self.simulation.mt_model.set_dipole_command(MT_DIPOLE_COMMAND)
+
+    def _sync_detumble_config(self, _checked=False):
+        global DETUMBLE_MODE, MT_ENABLED
+        DETUMBLE_MODE = self.config_dialog.read_detumble_enabled()
+        self.simulation.detumble_mode = DETUMBLE_MODE
+        self.simulation._update_body_inertia()
+        self.config_dialog._update_detumble_ui_state()
+        if DETUMBLE_MODE:
+            MT_ENABLED = False
+            self.simulation.mt_enabled = False
+            self.config_dialog.mt_enabled_checkbox.setChecked(False)
+        else:
+            self._sync_mt_config()
 
     def _apply_orbit(self):
         if self.playing:
@@ -1782,6 +2179,7 @@ class AttitudeMainWindow(QMainWindow):
         self.playing = False
         self.config_dialog.set_orbit_controls_enabled(True)
         self.config_dialog.set_rw_controls_enabled(True)
+        self.config_dialog.set_mt_controls_enabled(True)
         self.sidebar.set_playback_state(playing=False, paused=False)
         self.sidebar.set_orbit_ready(self.simulation.orbit_configured)
         self.sidebar.set_state_message(f"Simulation error:\n{message}")
@@ -1924,6 +2322,9 @@ class AttitudeMainWindow(QMainWindow):
         self._pending_stop = False
         self.sidebar.set_state_message("Computing…")
         self.config_dialog.set_orbit_controls_enabled(False)
+        self.config_dialog.set_rw_controls_enabled(False)
+        self.config_dialog.set_mt_controls_enabled(False)
+        self.config_dialog.set_detumble_controls_enabled(False)
         self.sidebar.set_playback_state(playing=True, paused=False)
         self.sidebar.time_slider.setEnabled(False)
         self._dispatch_simulation_step()
@@ -1936,6 +2337,8 @@ class AttitudeMainWindow(QMainWindow):
         self.paused = True
         self.config_dialog.set_orbit_controls_enabled(True)
         self.config_dialog.set_rw_controls_enabled(True)
+        self.config_dialog.set_mt_controls_enabled(True)
+        self.config_dialog.set_detumble_controls_enabled(True)
         self.sidebar.set_playback_state(playing=False, paused=True)
         self.sidebar.time_slider.setEnabled(self.simulation.frame_count() > 1)
         if self.simulation.frame_count() > 0:
@@ -1956,7 +2359,13 @@ class AttitudeMainWindow(QMainWindow):
         self.frame = 0
         self.config_dialog.set_orbit_controls_enabled(True)
         self.config_dialog.set_rw_controls_enabled(True)
+        self.config_dialog.set_mt_controls_enabled(True)
+        self.config_dialog.set_detumble_controls_enabled(True)
         self.config_dialog.set_rw_setpoint_fields(self.simulation.rw_setpoint)
+        self.config_dialog.set_mt_config_fields(
+            self.simulation.mt_enabled, self.simulation.mt_dipole_command
+        )
+        self.config_dialog.set_detumble_enabled(self.simulation.detumble_mode)
         self.sidebar.set_orbit_ready(self.simulation.orbit_configured)
         self.sidebar.set_playback_state(playing=False, paused=False)
         self.wheel_plot_window.clear()
@@ -1967,9 +2376,26 @@ class AttitudeMainWindow(QMainWindow):
 # ---- Entry point ----
 
 
-def main():
+def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Orbit and attitude visualization")
+    parser.add_argument(
+        "--detumble",
+        action="store_true",
+        help="Enable magnetorquer detumble mode (B-dot + NED z alignment)",
+    )
+    args = parser.parse_args(argv)
+
+    global DETUMBLE_MODE
+    if args.detumble:
+        DETUMBLE_MODE = True
+
     qt_app = QApplication(sys.argv)
     window = AttitudeMainWindow()
+    if args.detumble:
+        window.config_dialog.set_detumble_enabled(True)
+        window._sync_detumble_config()
     window.resize(1200, 800)
     window.show()
     sys.exit(qt_app.exec())

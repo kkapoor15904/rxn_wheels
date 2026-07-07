@@ -26,7 +26,7 @@ def _ned_roll_rate(t, eci_coords, eci_speed, attitude, omega_ib_b):
     euler_dot = ned_attitude_rates_from_frame(
         t, eci_coords, eci_speed, attitude, omega_ib_b
     )
-    return float(euler_dot[2])
+    return float(euler_dot[0])
 
 
 def run_scenario(name, setpoint, orbit_cache=None):
@@ -56,7 +56,7 @@ def run_scenario(name, setpoint, orbit_cache=None):
         )
 
         t_hist.append(frame["t"])
-        roll_hist.append(attitude[2])
+        roll_hist.append(attitude[0])
         roll_rate_hist.append(roll_rate)
         omega_ib_hist.append(omega_ib_b)
 

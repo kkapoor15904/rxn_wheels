@@ -11,7 +11,7 @@ The project models a spacecraft in Earth orbit (ECI / ECEF / NED frames), integr
 | `attitude_visuals.py` | **Main orbit/attitude viewer** — pre-computed ECI orbit, NED/body axes, Earth sphere, PySide6 playback GUI |
 | `visuals.py` | **Reaction-wheel tuning GUI** — live RW PID sim, spinning cube (separate from orbit viewer) |
 | `tuning.py` | RW motor PID simulation + matplotlib tuning plots |
-| `tuning_total.py` | Simplified whole-attitude cascade tuner (outer attitude PID → wheel rates → inner RW PID) |
+| `tuning_total.py` | Whole-attitude cascade tuner (separate outer angle/rate PIDs → wheel rates → inner RW PID); **PySide6 GUI streams plots live** |
 | `core.py` | Orbital state, attitude kinematics, frame transforms, RW state classes |
 | `utils.py` | Constants, `rot()`, integrators, PID, numerical Jacobians |
 
@@ -39,13 +39,16 @@ With the virtual environment activated:
 # 3D orbit + attitude playback
 python attitude_visuals.py
 
+# Detumble mode (magnetorquer B-dot + body +Z aligned to NED Down)
+python attitude_visuals.py --detumble
+
 # Reaction-wheel PID GUI
 python visuals.py
 
 # RW motor gain tuning (matplotlib)
 python tuning.py
 
-# Whole-attitude cascade tuning (matplotlib)
+# Whole-attitude cascade tuning (PySide6 GUI streams simulation; --matplotlib for batch plots)
 python tuning_total.py
 ```
 
@@ -126,7 +129,7 @@ rot(-(lat + π/2), Y) @ rot(lon, Z)
 
 ### Attitude kinematics (`attitude_rate`)
 
-Euler attitude vector: **`[yaw, pitch, roll]`** radians, relative to **NED frame O**.
+Euler attitude vector: **`[roll, pitch, yaw]`** radians, relative to **NED frame O**.
 
 Input state: `[omega_IB_B, attitude, WGS_pos, WGS_rate]`.
 
@@ -134,10 +137,11 @@ Input state: `[omega_IB_B, attitude, WGS_pos, WGS_rate]`.
 omega_IO_O = m_oi @ omega_IE_I + skew_to_vct(m_oe @ m_eo_dot)
 omega_IO_B = m_bo @ omega_IO_O
 omega_OB_B = omega_IB_B - omega_IO_B
-euler_dot  = solve(E(attitude), omega_OB_B)
+euler_dot  = solve(E(attitude), omega_OB_B)   # [roll_rate, pitch_rate, yaw_rate]
 ```
 
-`E` is `omega_OB_B_from_euler_attitude_mat` (3×3 Euler-rate matrix).
+`E` is `omega_OB_B_from_euler_attitude_mat` (3×3 Euler-rate matrix) with
+`omega_OB_B = E @ euler_dot`.
 
 **Initial attitude:** `attitude0 = [0, 0, 0]` → body frame aligned with NED at t = 0.
 
@@ -147,7 +151,7 @@ euler_dot  = solve(E(attitude), omega_OB_B)
 2. Initialize: `R_IB = M_BO(attitude0) @ m_oi(t=0)`.
 3. Each step, if `omega_IB_B ≠ 0`: `R_IB ← Rotation.from_rotvec(ω_IB_B * dt) @ R_IB`.
 4. If `omega_IB_B = 0`: **`R_IB` stays constant** (body inertially fixed).
-5. NED Euler for HUD: `R_BO = R_IB @ m_oi.T` → `Rotation.as_euler('ZYX')`.
+5. NED Euler for HUD: `R_BO = R_IB @ m_oi.T` → `euler_zyx_from_matrix(R_BO)` → `[roll, pitch, yaw]`.
 
 `attitude_rate()` remains valid for future closed-loop sims with reaction wheels; use rotation-matrix/quaternion integration on SO(3), not `attitude += euler_dot * dt`.
 
@@ -261,7 +265,14 @@ matrix[3, :3]  = pos_km                 # translation in ROW 3, not column 3
 - Timeline scrub slider + `t / t_max` label
 - Speed slider 0.1×–4.0× (`BASE_FRAME_MS / speed`)
 - Chase camera, body-fixed axes toggle, show/hide Earth
-- HUD: `t`, `|r|`, `|v|` (ECI), `[yaw, pitch, roll]` deg
+- HUD: `t`, `|r|`, `|v|` (ECI), `[roll, pitch, yaw]` deg
+
+**Detumble mode** (Configuration → Magnetorquers / detumble, or `--detumble`):
+
+- Magnetorquer-only control (reaction wheels disabled).
+- High |ω|: B-dot damping (`m ∝ −k ω×B`).
+- Low |ω|: blend to nadir hold — body **+Z** aligned with **NED Down** (+Z_O, toward Earth center).
+- Initial body rate `[0.1, 0.05, 0.15]` rad/s when detumble is enabled at reset.
 
 ---
 
@@ -299,7 +310,6 @@ max(np.degrees(arccos((trace(r_ib[0].T @ r_ib[i]) - 1) / 2))) ≈ 0
 
 ### Known issues / TODOs
 
-- `M_BO` docstring incorrectly says "ECEF to NED" — it maps **O → B**.
 - `ReactionWheelStates.__init__` has `self.R = self.R` (likely bug; not yet fixed).
 - Full closed loop (RW torque → attitude → orbit viewer) not fully wired yet.
 - `attitude_rate` + Euler integration path in `core.py` comment flow should use SO(3) integration when connected to RW sim.

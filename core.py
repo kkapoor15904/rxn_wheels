@@ -3,7 +3,7 @@
 import numpy as np
 from numpy.typing import ArrayLike
 
-from utils import MU, OMEGA_E, R_EARTH, derivative, rot, skew_to_vct
+from utils import MU, OMEGA_E, R_EARTH, from_skew, rot, rot_dot
 
 _F64 = np.float64
 
@@ -17,7 +17,7 @@ def M_EI(t: float):
     """
     Transform from ECI to ECEF.
     """
-    return rot(OMEGA_E * t, [0, 0, 1])
+    return rot(OMEGA_E * t, 3)
 
 
 def M_OE(WGS_pos: ArrayLike):
@@ -30,22 +30,82 @@ def M_OE(WGS_pos: ArrayLike):
 
     lat, lon = tuple(WGS_pos[:-1])
 
-    return rot(-(lat + np.pi / 2), [0, 1, 0]) @ rot(lon, [0, 0, 1])
+    return rot(-(lat + np.pi / 2), 2) @ rot(lon, 3)
 
 
-# Jacobian matrix (3x3x3) for M_OE with respect to [lat, lon, r]
-dM_OE = derivative(M_OE)
+def dM_OE(WGS_pos: ArrayLike, WGS_rate: ArrayLike):
+    """
+    Time derivative of M_OE given WGS position and rates [lat_rate, lon_rate, r_rate].
+    """
+    WGS_pos = np.asarray(WGS_pos, dtype=_F64)
+    WGS_rate = np.asarray(WGS_rate, dtype=_F64)
+    lat, lon = WGS_pos[0], WGS_pos[1]
+    lat_rate, lon_rate = WGS_rate[0], WGS_rate[1]
+    R_lat = rot(-(lat + np.pi / 2), 2)
+    R_lon = rot(lon, 3)
+    return rot_dot(-(lat + np.pi / 2), -lat_rate, 2) @ R_lon + R_lat @ rot_dot(
+        lon, lon_rate, 3
+    )
 
 
 def M_BO(attitude_vct: ArrayLike):
     """
-    Transform from ECEF to NED.
+    Transform from NED frame O to body frame B.
+
+    ``attitude_vct = [roll, pitch, yaw]`` radians (ZYX intrinsic / Tait–Bryan):
+
+    ``M_BO = rot(roll, X) @ rot(pitch, Y) @ rot(yaw, Z)``.
     """
     attitude_vct = np.asarray(attitude_vct, dtype=_F64)
 
-    yaw, pitch, roll = tuple(attitude_vct)
+    roll, pitch, yaw = tuple(attitude_vct)
 
-    return rot(roll, [1, 0, 0]) @ rot(pitch, [0, 1, 0]) @ rot(yaw, [0, 0, 1])
+    return rot(roll, 1) @ rot(pitch, 2) @ rot(yaw, 3)
+
+
+def dM_BO(attitude_vct: ArrayLike, attitude_rate: ArrayLike):
+    """
+    Time derivative of ``M_BO`` given body attitude and Euler rates.
+
+    ``attitude_vct = [roll, pitch, yaw]`` and
+    ``attitude_rate = [roll_rate, pitch_rate, yaw_rate]`` (rad/s), matching
+    ``M_BO = rot(roll, X) @ rot(pitch, Y) @ rot(yaw, Z)``.
+
+    Parameters
+    ----------
+    attitude_vct : array-like
+        [roll, pitch, yaw], ZYX Euler angles in radians.
+    attitude_rate : array-like
+        [roll_rate, pitch_rate, yaw_rate] in radians/sec.
+
+    Returns
+    -------
+    dM_BO : ndarray
+        Time derivative of the O → B rotation matrix.
+    """
+    attitude_vct = np.asarray(attitude_vct, dtype=_F64)
+    attitude_rate = np.asarray(attitude_rate, dtype=_F64)
+
+    roll, pitch, yaw = attitude_vct
+    roll_rate, pitch_rate, yaw_rate = attitude_rate
+
+    # Compute rotation derivatives using chain rule:
+    # M_BO = R1(roll) @ R2(pitch) @ R3(yaw)
+    #
+    # dM_BO/dt = dR1/dt @ R2 @ R3 + R1 @ dR2/dt @ R3 + R1 @ R2 @ dR3/dt
+    #
+    # dR_axis/dt = rot_dot(angle, angle_rate, axis)
+
+    R1 = rot(roll, 1)
+    R2 = rot(pitch, 2)
+    R3 = rot(yaw, 3)
+
+    dR1 = rot_dot(roll, roll_rate, 1)
+    dR2 = rot_dot(pitch, pitch_rate, 2)
+    dR3 = rot_dot(yaw, yaw_rate, 3)
+
+    dM = dR1 @ R2 @ R3 + R1 @ dR2 @ R3 + R1 @ R2 @ dR3
+    return dM
 
 
 def to_WGS(coords: ArrayLike):
@@ -66,26 +126,47 @@ def to_WGS(coords: ArrayLike):
     return np.stack([lat, lon, r]).squeeze()
 
 
-dto_WGS = derivative(to_WGS)
+def dto_WGS(coords: ArrayLike, speeds: ArrayLike):
+    """
+    WGS rates [lat_rate, lon_rate, r_rate] from ECEF coordinates and speeds.
+    """
+    coords = np.asarray(coords, dtype=_F64)
+    speeds = np.asarray(speeds, dtype=_F64)
+    x, y, z = coords[0], coords[1], coords[2]
+    vx, vy, vz = speeds[0], speeds[1], speeds[2]
+    rho_sq = x * x + y * y
+    rho = np.sqrt(rho_sq)
+    rho_z_sq = rho_sq + z * z
+    r = np.sqrt(rho_z_sq)
+    inv_rho_rho_z = 1.0 / (rho * rho_z_sq)
+    inv_rho_sq = 1.0 / rho_sq
+    inv_r = 1.0 / r
+    lat_rate = (-x * z * vx - y * z * vy + rho * vz) * inv_rho_rho_z
+    lon_rate = (-y * vx + x * vy) * inv_rho_sq
+    r_rate = (x * vx + y * vy + z * vz) * inv_r
+    return np.array([lat_rate, lon_rate, r_rate], dtype=_F64)
 
 
 def to_WGS_rates(coords: ArrayLike, speeds: ArrayLike):
     """
     Computes WGS rates using ECEF coordinates and ECEF speeds.
     """
-    coords = np.asarray(coords, dtype=_F64)
-    speeds = np.asarray(speeds, dtype=_F64)
-
-    return dto_WGS(coords) @ speeds
+    return dto_WGS(coords, speeds)
 
 
 def omega_OB_B_from_euler_attitude_mat(attitude_vct: ArrayLike):
     """
-    Transformation matrix to convert the Euler attitude vector `[yaw, pitch, roll]` to `omega_OB_B`.
+    Euler-rate matrix ``E`` such that ``omega_OB_B = E @ euler_dot``.
+
+    ``attitude_vct = [roll, pitch, yaw]`` and
+    ``euler_dot = [roll_rate, pitch_rate, yaw_rate]`` for
+    ``M_BO = rot(roll, X) @ rot(pitch, Y) @ rot(yaw, Z)``.
+
+    Recover rates with ``euler_dot = solve(E, omega_OB_B)`` (see ``attitude_rate``).
     """
 
     attitude_vct = np.asarray(attitude_vct, dtype=_F64)
-    pitch, roll = tuple(attitude_vct[1:])
+    roll, pitch, _yaw = tuple(attitude_vct)
 
     sr = np.sin(roll)
     cr = np.cos(roll)
@@ -94,9 +175,9 @@ def omega_OB_B_from_euler_attitude_mat(attitude_vct: ArrayLike):
 
     return np.array(
         [
-            [-sp, 0, 1],
-            [cp * sr, cr, 0],
-            [cp * cr, -sr, 0],
+            [1, 0, -sp],
+            [0, cr, cp * sr],
+            [0, -sr, cp * cr],
         ],
         dtype=_F64,
     )
@@ -107,10 +188,13 @@ def omega_OB_B_from_euler_attitude_mat(attitude_vct: ArrayLike):
 
 def attitude_rate(state, t: float):
     """
-    Computes the attitude rate using the external torque applied on the body and the relative motion of the NED frame with respect to the ECI frame.
+    NED Euler rates from body inertial rate and frame transport.
+
+    ``current_attitude`` and the returned vector are ``[roll, pitch, yaw]`` and
+    ``[roll_rate, pitch_rate, yaw_rate]`` (rad/s).
 
     Params:
-        `state`: `ArrayLike` - `[omega_IB_B, current_attitude, current_WGS_pos, current_WGS_rate]`
+        `state`: `[omega_IB_B, current_attitude, current_WGS_pos, current_WGS_rate]`
     """
 
     state = np.vstack([np.asarray(s, dtype=_F64) for s in state])
@@ -123,13 +207,13 @@ def attitude_rate(state, t: float):
     m_ei = M_EI(t)
     m_oe = M_OE(current_WGS_pos)
     m_bo = M_BO(current_attitude)
-    m_eo_dot = np.einsum("ijk,i->kj", dM_OE(current_WGS_pos), current_WGS_rate)
+    m_oe_dot = dM_OE(current_WGS_pos, current_WGS_rate)
 
     m_oi = m_oe @ m_ei
 
     omega_IE_O = m_oi @ omega_IE_I
 
-    omega_EO_O = skew_to_vct(m_oe @ m_eo_dot)
+    omega_EO_O = from_skew(m_oe_dot @ m_oe.T)
 
     omega_IO_O = omega_IE_O + omega_EO_O
     omega_IO_B = m_bo @ omega_IO_O
@@ -160,11 +244,7 @@ class BodyPositionState:
         self.p = self.a * (1 - self.e**2)
         self.E_tot = -MU / (2 * self.a)
 
-        self.M_IP = (
-            rot(self.RAAN, [0, 0, 1])
-            @ rot(self.INC, [1, 0, 0])
-            @ rot(self.AOP, [0, 0, 1])
-        )
+        self.M_IP = rot(self.RAAN, 3) @ rot(self.INC, 1) @ rot(self.AOP, 3)
 
         self.reset()
 
@@ -362,6 +442,284 @@ class ReactionWheelStates:
         """Reaction torque applied to the spacecraft (opposite wheel torque)."""
         torque = self.torque_B(omega_BW_B_dot, omega_IB_B, omega_IB_B_dot)
         return -torque
+
+
+# ---- Magnetorquer defaults & model ----
+
+# Earth dipole moment magnitude (A·m²) and axis in ECI (unit vector, ~11° tilt simplified).
+MU0_OVER_4PI = np.float64(1e-7)  # H/m
+DEFAULT_MU_EARTH_DIPOLE = np.float64(7.94e22)
+DEFAULT_DIPOLE_AXIS_ECI = np.array([0.0, 0.16, 0.98], dtype=_F64)
+DEFAULT_MT_DIPOLE_MAX = np.float64(10.0)
+
+
+def magnetic_field_eci(
+    r_eci: ArrayLike,
+    mu_dipole: float = DEFAULT_MU_EARTH_DIPOLE,
+    m_hat_eci: ArrayLike = DEFAULT_DIPOLE_AXIS_ECI,
+) -> np.ndarray:
+    """
+    Geocentric dipole magnetic field in ECI at position ``r_eci`` (m from Earth center).
+
+    ``B_I = (μ₀/4π) (3 (m·r̂) r̂ - m) / |r|³`` with ``m = mu_dipole * m_hat_eci``.
+    """
+    r_eci = np.asarray(r_eci, dtype=_F64)
+    m_hat = np.asarray(m_hat_eci, dtype=_F64)
+    m_hat = m_hat / np.linalg.norm(m_hat)
+    m = mu_dipole * m_hat
+
+    r_norm = np.linalg.norm(r_eci)
+    if r_norm == 0.0:
+        return np.zeros(3, dtype=_F64)
+
+    r_hat = r_eci / r_norm
+    return MU0_OVER_4PI * (3.0 * np.dot(m, r_hat) * r_hat - m) / r_norm**3
+
+
+class MagnetorquerState:
+    """
+    Simple magnetorquer: commanded dipole ``m`` (A·m²) in body frame produces
+    ``τ_B = m × B_B`` where ``B_B = R_IB @ B_I``.
+    """
+
+    def __init__(
+        self,
+        dipole_max: float = DEFAULT_MT_DIPOLE_MAX,
+        mu_dipole: float = DEFAULT_MU_EARTH_DIPOLE,
+        m_hat_eci: ArrayLike = DEFAULT_DIPOLE_AXIS_ECI,
+    ) -> None:
+        self.dipole_max = np.float64(dipole_max)
+        self.mu_dipole = np.float64(mu_dipole)
+        self.m_hat_eci = np.asarray(m_hat_eci, dtype=_F64)
+        self.dipole_command = np.zeros(3, dtype=_F64)
+        self.reset()
+
+    def reset(self):
+        self.dipole_command = np.zeros(3, dtype=_F64)
+
+    def set_dipole_command(self, m_command: ArrayLike):
+        """Set body-frame dipole command (A·m²), clipped to ``±dipole_max`` per axis."""
+        m = np.asarray(m_command, dtype=_F64)
+        self.dipole_command = np.clip(m, -self.dipole_max, self.dipole_max)
+
+    def magnetic_field_eci(self, r_eci: ArrayLike) -> np.ndarray:
+        return magnetic_field_eci(r_eci, self.mu_dipole, self.m_hat_eci)
+
+    def magnetic_field_body(self, r_eci: ArrayLike, r_ib: ArrayLike) -> np.ndarray:
+        """Geomagnetic field in body frame (``B_B = R_IB @ B_I``)."""
+        r_ib = np.asarray(r_ib, dtype=_F64)
+        return r_ib @ self.magnetic_field_eci(r_eci)
+
+    def torque_on_body(
+        self,
+        r_eci: ArrayLike,
+        r_ib: ArrayLike,
+        dipole_command: ArrayLike | None = None,
+    ) -> np.ndarray:
+        """Magnetorquer torque on the spacecraft body (N·m)."""
+        if dipole_command is None:
+            m_b = self.dipole_command
+        else:
+            m_b = np.clip(
+                np.asarray(dipole_command, dtype=_F64),
+                -self.dipole_max,
+                self.dipole_max,
+            )
+        b_b = self.magnetic_field_body(r_eci, r_ib)
+        return np.cross(m_b, b_b)
+
+
+# ---- Magnetorquer detumble / nadir control ----
+
+# Body +Z is aligned toward Earth center (nadir) in detumble mode.
+BODY_Z_NADIR = True
+
+
+def clip_dipole_command(
+    m_command: ArrayLike, dipole_max: float = DEFAULT_MT_DIPOLE_MAX
+) -> np.ndarray:
+    """Clip body-frame dipole command to per-axis limits (A·m²)."""
+    return np.clip(np.asarray(m_command, dtype=_F64), -dipole_max, dipole_max)
+
+
+def b_dot_dipole_command(
+    omega_ib_b: ArrayLike,
+    b_b: ArrayLike,
+    gain: float = 2e6,
+    dipole_max: float = DEFAULT_MT_DIPOLE_MAX,
+) -> np.ndarray:
+    """
+    B-dot rate damping: ``m ∝ +k (ω × B)`` in body frame with ``τ = m × B``.
+
+    Dissipates kinetic energy (sign matched to this repo's ``τ = m × B`` convention).
+    """
+    omega_ib_b = np.asarray(omega_ib_b, dtype=_F64)
+    b_b = np.asarray(b_b, dtype=_F64)
+    return clip_dipole_command(gain * np.cross(omega_ib_b, b_b), dipole_max)
+
+
+def ned_z_direction_inertial(wgs_coords: ArrayLike, t: float) -> np.ndarray:
+    """NED Down (+Z_O) unit vector in ECI coordinates."""
+    m_oi = M_OE(wgs_coords) @ M_EI(t)
+    return m_oi.T @ np.array([0.0, 0.0, 1.0], dtype=_F64)
+
+
+def ned_z_direction_body(
+    r_ib: ArrayLike,
+    wgs_coords: ArrayLike | None = None,
+    t: float | None = None,
+    r_eci: ArrayLike | None = None,
+) -> np.ndarray:
+    """
+    NED Down (+Z_O) expressed in body frame.
+
+    Body +Z should align with this vector in detumble mode. Prefer ``(wgs_coords, t)``
+    for the local NED frame; ``r_eci`` uses ``-r̂`` (equivalent at the sub-satellite point).
+    """
+    r_ib = np.asarray(r_ib, dtype=_F64)
+    if wgs_coords is not None and t is not None:
+        z_ned_i = ned_z_direction_inertial(wgs_coords, t)
+    elif r_eci is not None:
+        r_eci = np.asarray(r_eci, dtype=_F64)
+        r_norm = np.linalg.norm(r_eci)
+        if r_norm == 0.0:
+            z_ned_i = np.array([0.0, 0.0, -1.0], dtype=_F64)
+        else:
+            z_ned_i = -r_eci / r_norm
+    else:
+        raise ValueError("Provide (wgs_coords, t) or r_eci for NED Down direction")
+
+    z_desired = r_ib @ z_ned_i
+    z_norm = np.linalg.norm(z_desired)
+    if z_norm == 0.0:
+        return np.array([0.0, 0.0, 1.0], dtype=_F64)
+    return z_desired / z_norm
+
+
+def nadir_direction_body(r_eci: ArrayLike, r_ib: ArrayLike) -> np.ndarray:
+    """Unit nadir vector in body frame (alias for ``ned_z_direction_body`` via ``r_eci``)."""
+    return ned_z_direction_body(r_ib, r_eci=r_eci)
+
+
+def nadir_pointing_dipole_command(
+    r_ib: ArrayLike,
+    b_b: ArrayLike,
+    gain: float = 1e6,
+    dipole_max: float = DEFAULT_MT_DIPOLE_MAX,
+    r_eci: ArrayLike | None = None,
+    wgs_coords: ArrayLike | None = None,
+    t: float | None = None,
+) -> np.ndarray:
+    """
+    NED-z alignment via cross-product steering: ``m ∝ (z_B × z_des) × B``.
+
+    Aligns body +Z with NED Down (+Z_O, toward Earth center) when ``BODY_Z_NADIR`` is True.
+    """
+    b_b = np.asarray(b_b, dtype=_F64)
+    z_body = np.array([0.0, 0.0, 1.0], dtype=_F64)
+    z_desired = ned_z_direction_body(
+        r_ib, wgs_coords=wgs_coords, t=t, r_eci=r_eci
+    )
+    error_axis = np.cross(z_body, z_desired)
+    return clip_dipole_command(gain * np.cross(error_axis, b_b), dipole_max)
+
+
+def detumble_blend_weight(
+    omega_ib_b: ArrayLike,
+    omega_threshold: float = 0.02,
+    blend_width: float = 0.01,
+) -> float:
+    """
+    Smooth blend from B-dot (weight 0) to nadir pointing (weight 1) as |ω| drops.
+    """
+    omega_norm = float(np.linalg.norm(np.asarray(omega_ib_b, dtype=_F64)))
+    if blend_width <= 0.0:
+        return 1.0 if omega_norm <= omega_threshold else 0.0
+    t = (omega_threshold + blend_width - omega_norm) / (2.0 * blend_width)
+    return float(np.clip(t, 0.0, 1.0))
+
+
+class MagnetorquerDetumbleController:
+    """
+    Magnetorquer-only detumble + nadir hold.
+
+    Blends B-dot damping at high rates with nadir alignment once rates are low.
+    """
+
+    def __init__(
+        self,
+        dipole_max: float = DEFAULT_MT_DIPOLE_MAX,
+        k_bdot: float = 2e6,
+        k_nadir: float = 5e5,
+        omega_threshold: float = 0.02,
+        blend_width: float = 0.01,
+    ) -> None:
+        self.dipole_max = np.float64(dipole_max)
+        self.k_bdot = np.float64(k_bdot)
+        self.k_nadir = np.float64(k_nadir)
+        self.omega_threshold = np.float64(omega_threshold)
+        self.blend_width = np.float64(blend_width)
+
+    def dipole_command(
+        self,
+        omega_ib_b: ArrayLike,
+        r_eci: ArrayLike,
+        r_ib: ArrayLike,
+        b_b: ArrayLike | None = None,
+        b_eci: ArrayLike | None = None,
+        wgs_coords: ArrayLike | None = None,
+        t: float | None = None,
+    ) -> np.ndarray:
+        """
+        Combined detumble dipole command in body frame (A·m²).
+
+        Supply either ``b_b`` or ``(b_eci, r_ib)`` for the geomagnetic field.
+        Optional ``(wgs_coords, t)`` use the local NED Down axis for z alignment.
+        """
+        omega_ib_b = np.asarray(omega_ib_b, dtype=_F64)
+        r_eci = np.asarray(r_eci, dtype=_F64)
+        r_ib = np.asarray(r_ib, dtype=_F64)
+        if b_b is None:
+            if b_eci is None:
+                raise ValueError("Provide b_b or b_eci for magnetic field")
+            b_b = r_ib @ np.asarray(b_eci, dtype=_F64)
+        else:
+            b_b = np.asarray(b_b, dtype=_F64)
+
+        m_bdot = b_dot_dipole_command(
+            omega_ib_b, b_b, gain=float(self.k_bdot), dipole_max=float(self.dipole_max)
+        )
+        w_nadir = detumble_blend_weight(
+            omega_ib_b, float(self.omega_threshold), float(self.blend_width)
+        )
+        if w_nadir <= 0.0:
+            return m_bdot
+        m_nadir = nadir_pointing_dipole_command(
+            r_ib,
+            b_b,
+            gain=float(self.k_nadir),
+            dipole_max=float(self.dipole_max),
+            r_eci=r_eci,
+            wgs_coords=wgs_coords,
+            t=t,
+        )
+        if w_nadir >= 1.0:
+            return m_nadir
+        return clip_dipole_command(
+            (1.0 - w_nadir) * m_bdot + w_nadir * m_nadir, float(self.dipole_max)
+        )
+
+    def torque_command(
+        self,
+        omega_ib_b: ArrayLike,
+        r_eci: ArrayLike,
+        r_ib: ArrayLike,
+        b_eci: ArrayLike,
+    ) -> np.ndarray:
+        """Magnetorquer torque on the body from the combined dipole law."""
+        m_cmd = self.dipole_command(omega_ib_b, r_eci, r_ib, b_eci=b_eci)
+        b_b = np.asarray(r_ib, dtype=_F64) @ np.asarray(b_eci, dtype=_F64)
+        return np.cross(m_cmd, b_b)
 
 
 # ---- Simulation flow (reference) ----
